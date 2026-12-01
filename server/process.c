@@ -528,8 +528,7 @@ static void log_process_event( struct process *process, const char *fmt, ... )
     static unsigned int bottle_inode = 0;
     const char *name = getenv( "CX_WINE_USAGE_LOGFILE" );
     const char *appid = getenv( "CX_BOTTLE_CREATOR_APPID" );
-    struct memory_view *exe;
-    struct unicode_str nt_name;
+    struct unicode_str nt_name = { process->image, process->imagelen };
     char *ptr, *buffer, prefix[128], bottleid[12];
     int fd, len1, len2, len3, len4;
     va_list args;
@@ -540,8 +539,7 @@ static void log_process_event( struct process *process, const char *fmt, ... )
 
     if ((fd = open( name, O_WRONLY | O_APPEND | O_CREAT, 0600 )) == -1) return;
 
-    if (!(exe = get_exe_view( process )) || !get_view_nt_name( exe, &nt_name ))
-        goto done;
+    if (!nt_name.str) goto done;
 
     if (!bottle_inode)
     {
