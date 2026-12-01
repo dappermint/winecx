@@ -833,6 +833,7 @@ static struct device *create_device(struct DeviceInfoSet *set,
         RegSetValueExW(device->key, L"Phantom", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
 
     SETUPDI_GuidToString(class, guidstr);
+    wcslwr(guidstr);
     SETUPDI_SetDeviceRegistryPropertyW(device, SPDRP_CLASSGUID,
         (const BYTE *)guidstr, sizeof(guidstr));
 
@@ -1974,16 +1975,16 @@ static void SETUPDI_EnumerateMatchingInterfaces(struct DeviceInfoSet *set, const
 
         /* Copy path, starting after the "\\?\". */
         wcscpy(buf, &path[4]);
-        /* Replace the last '#' with a NULL terminator. */
-        tmp = wcsrchr(buf, '#');
-        *tmp = 0;
 
         /*
-         * Characters between the last '#' and the '{' from the GUID contain
-         * the refstr, if present.
+         * If the interface has a refstr, it is appended after the class GUID
+         * with a '\' prefix, e.g "{class-guid}\<refstr>". If there is no refstr,
+         * the path will have no '\' after the class GUID.
          */
-        refstr = tmp + 1;
-        tmp = wcschr(refstr, '{');
+        refstr = wcsrchr(buf, '}') + 2;
+
+        /* Replace the last '#' with a NULL terminator. */
+        tmp = wcsrchr(buf, '#');
         *tmp = 0;
 
         /* Now replace '#' with '\' to reconstruct the instance ID. */
@@ -2978,6 +2979,11 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(HDEVINFO devinfo,
 
     TRACE("devinfo %p, device_data %p, property %ld, type %p, buffer %p, size %ld, required %p\n",
             devinfo, device_data, Property, PropertyRegDataType, PropertyBuffer, PropertyBufferSize, RequiredSize);
+
+    /* The ASCII version if this function returns a wide string for this property. */
+    if (Property == SPDRP_BASE_CONTAINERID)
+        return SetupDiGetDeviceRegistryPropertyW(devinfo, device_data, Property, PropertyRegDataType, PropertyBuffer,
+                PropertyBufferSize, RequiredSize);
 
     if (!(device = get_device(devinfo, device_data)))
         return FALSE;

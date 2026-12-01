@@ -509,7 +509,7 @@ static enum pdb_result pdb_reader_internal_binary_search(size_t num_elt,
                                                          enum pdb_result (*cmp)(unsigned idx, int *cmp_ressult, void *user),
                                                          size_t *found, void *user);
 static enum pdb_result pdb_reader_symref_from_cv_typeid(struct pdb_reader *pdb, cv_typ_t cv_typeid, symref_t *symref);
-static enum pdb_result pdb_reader_ensure_compiland_symbol_present(struct pdb_reader *pdb, unsigned compiland_index, pdbsize_t stream_offset, symref_t *symref);
+static enum pdb_result pdb_reader_ensure_compiland_symbol_present(struct pdb_reader *pdb, struct pdb_compiland *compiland, pdbsize_t stream_offset, symref_t *symref);
 
 static enum pdb_result pdb_reader_init(struct pdb_reader *pdb, struct module *module, HANDLE file,
                                        const IMAGE_SECTION_HEADER *sections, unsigned num_sections)
@@ -542,6 +542,11 @@ static enum pdb_result pdb_reader_init(struct pdb_reader *pdb, struct module *mo
         ERR("PDB reader doesn't recognize format (%s)\n", wine_dbgstr_a((char*)&hdr));
         return R_PDB_INVALID_PDB_FILE;
     }
+    if (!hdr.block_size)
+    {
+        ERR("Unexpected header.block_size %u\n", hdr.block_size);
+        return R_PDB_INVALID_PDB_FILE;
+    }
     pdb->block_size = hdr.block_size;
     if ((result = pdb_reader_alloc(pdb, pdb->block_size * ARRAY_SIZE(pdb->cache), (void **)&pdb->fetch_cache_blocks))) goto failure;
     for (i = 0; i < ARRAY_SIZE(pdb->cache); i++)
@@ -563,8 +568,11 @@ static enum pdb_result pdb_reader_init(struct pdb_reader *pdb, struct module *mo
     blocks = &toc->stream_size[toc->num_streams];
     for (i = 0; i < pdb->toc->num_streams; i++)
     {
-        if (toc->stream_size[i] == 0 || toc->stream_size[i] == ~0u)
+        /* we expect a stream size rounded up to block size, to fit in 32bit int */
+        if (!toc->stream_size[i] || toc->stream_size[i] > ~0u - pdb->block_size)
         {
+            if (toc->stream_size[i])
+                WARN("Disabling too large stream %u (%x)\n", i, toc->stream_size[i]);
             pdb->streams[i].blocks = NULL;
             pdb->toc->stream_size[i] = 0;
         }
@@ -692,6 +700,13 @@ static enum pdb_result pdb_reader_load_stream_name_table(struct pdb_reader *pdb)
             if ((result = pdb_reader_READ(pdb, &walker, &str_offset)) ||
                 (result = pdb_reader_READ(pdb, &walker, &stream_id)))
                 goto failure;
+            if (stream_id >= pdb->toc->num_streams ||
+                str_offset >= ds_root.cbNames ||
+                !memchr(pdb->stream_names + str_offset, '\0', ds_root.cbNames - str_offset))
+            {
+                result = R_PDB_INVALID_PDB_FILE;
+                goto failure;
+            }
             pdb->streams[stream_id].name = pdb->stream_names + str_offset;
         }
     }
@@ -1238,7 +1253,7 @@ static enum pdb_result pdb_reader_enum_lines_linetab2(struct pdb_reader *pdb, co
             struct CV_Line_t *lines;
             char *string;
             unsigned i;
-            BOOL match = TRUE;
+            BOOL match;
 
             if ((result = pdb_reader_alloc_and_read(pdb, &sub_walker, files_hdr.nLines * sizeof(lines[0]),
                                                     (void**)&lines))) return result;
@@ -1246,32 +1261,35 @@ static enum pdb_result pdb_reader_enum_lines_linetab2(struct pdb_reader *pdb, co
             /* should filter on filename */
             current_stream_offset = checksum_walker.offset;
             checksum_walker.offset += files_hdr.offFile;
-            if ((result = pdb_reader_READ(pdb, &checksum_walker, &checksum))) return result;
-            if ((result = pdb_reader_alloc_and_fetch_global_string(pdb, checksum.strOffset, &string))) return result;
+            if ((result = pdb_reader_READ(pdb, &checksum_walker, &checksum)) ||
+                (result = pdb_reader_alloc_and_fetch_global_string(pdb, checksum.strOffset, &string)))
+            {
+                pdb_reader_free(pdb, lines);
+                return result;
+            }
             checksum_walker.offset = current_stream_offset;
 
-            if (source_file_regex)
-                match = symt_match_stringAW(string, source_file_regex, FALSE);
-            if (!match)
+            match = !source_file_regex || symt_match_stringAW(string, source_file_regex, FALSE);
+            if (match)
             {
-                sub_walker.offset += files_hdr.nLines * sizeof(struct CV_Line_t);
-                if (lines_hdr.flags & CV_LINES_HAVE_COLUMNS)
-                    sub_walker.offset += files_hdr.nLines * sizeof(struct CV_Column_t);
-                continue;
+                if (strlen(string) < ARRAY_SIZE(source_code_info->FileName))
+                    strcpy(source_code_info->FileName, string);
+                else
+                    source_code_info->FileName[0] = '\0';
             }
-            if (strlen(string) < ARRAY_SIZE(source_code_info->FileName))
-                strcpy(source_code_info->FileName, string);
-            else
-                source_code_info->FileName[0] = '\0';
             pdb_reader_free(pdb, string);
 
-            for (i = 0; i < files_hdr.nLines; i++)
+            if (match)
             {
-                source_code_info->Address = lineblk_base + lines[i].offset;
-                source_code_info->LineNumber = lines[i].linenumStart;
-                if (!cb(source_code_info, user)) return R_PDB_NOT_FOUND;
+                for (i = 0; i < files_hdr.nLines; i++)
+                {
+                    source_code_info->Address = lineblk_base + lines[i].offset;
+                    source_code_info->LineNumber = lines[i].linenumStart;
+                    if (!cb(source_code_info, user)) break;
+                }
             }
             pdb_reader_free(pdb, lines);
+            if (match && i < files_hdr.nLines) return R_PDB_NOT_FOUND;
             if (lines_hdr.flags & CV_LINES_HAVE_COLUMNS)
                 sub_walker.offset += files_hdr.nLines * sizeof(struct CV_Column_t);
         }
@@ -1724,9 +1742,13 @@ static enum pdb_result pdb_reader_load_DBI_hash_table(struct pdb_reader *pdb)
             else
                 end_index = num_hash_records;
             index++;
-
+            if (end_index < start_index)
+            {
+                result = R_PDB_INVALID_PDB_FILE;
+                goto on_error;
+            }
             bucket->num_entries = end_index - start_index;
-            if (end_index > start_index && (result = pdb_reader_alloc(pdb, sizeof(*bucket->entries) * bucket->num_entries, (void **)&bucket->entries))) goto on_error;
+            if ((result = pdb_reader_alloc(pdb, sizeof(*bucket->entries) * bucket->num_entries, (void **)&bucket->entries))) goto on_error;
             for (j = start_index; j < end_index; j++)
             {
                 walker.offset = sizeof(DBI_HASH_HEADER) + j * sizeof(DBI_HASH_RECORD);
@@ -1906,10 +1928,10 @@ static enum pdb_result pdb_reader_alloc_and_load_whole_stream(struct pdb_reader 
 
     memset(whole, 0, sizeof(*whole));
     if (stream_id >= pdb->toc->num_streams) return R_PDB_INVALID_ARGUMENT;
-    if (pdb->toc->stream_size[stream_id] == 0 || pdb->toc->stream_size[stream_id] == 0xFFFFFFFF) return R_PDB_NOT_FOUND;
+    if (pdb->toc->stream_size[stream_id] == 0) return R_PDB_NOT_FOUND;
 
     blocks = pdb->streams[stream_id].blocks;
-    num_blocks = ((pdboff_t)pdb->toc->stream_size[stream_id] + pdb->block_size - 1) / pdb->block_size;
+    num_blocks = pdb_reader_num_blocks(pdb, pdb->toc->stream_size[stream_id]);
     buffer = HeapAlloc(GetProcessHeap(), 0, num_blocks * pdb->block_size);
     if (!buffer) return R_PDB_OUT_OF_MEMORY;
 
@@ -3122,7 +3144,11 @@ static enum pdb_result pdb_reader_TPI_fillin_enumlist(struct pdb_reader *pdb, sy
     symref_t symref;
 
     if ((result = pdb_reader_TPI_alloc_and_read_full_reftype(pdb, enumlist_cv_typeid, &cv_reftype, &tpi_offset))) return result;
-    if (cv_reftype->generic.id != LF_FIELDLIST_V2) return PDB_REPORT_UNEXPECTED("enum list", cv_reftype->generic.id);
+    if (cv_reftype->generic.id != LF_FIELDLIST_V2)
+    {
+        pdb_reader_free(pdb, cv_reftype);
+        return PDB_REPORT_UNEXPECTED("enum list", cv_reftype->generic.id);
+    }
     start = ptr = (const unsigned char *)cv_reftype->fieldlist.list;
     last = (const unsigned char *)cv_reftype + sizeof(cv_reftype->generic.id) + cv_reftype->generic.len;
 
@@ -3162,7 +3188,11 @@ static enum pdb_result pdb_reader_TPI_fillin_enumlist(struct pdb_reader *pdb, sy
 
         case LF_INDEX_V2:
             if ((result = pdb_reader_TPI_fillin_enumlist(pdb, container_symref, cv_field->index_v2.ref,
-                                                         where, tfp))) return result;
+                                                         where, tfp)))
+            {
+                pdb_reader_free(pdb, cv_reftype);
+                return result;
+            }
             ptr += sizeof(cv_field->index_v2);
             break;
 
@@ -3236,7 +3266,11 @@ static enum pdb_result pdb_reader_TPI_fillin_UDTlist(struct pdb_reader *pdb, sym
     VARIANT v;
 
     if ((result = pdb_reader_TPI_alloc_and_read_full_reftype(pdb, udtlist_cv_typeid, &cv_reftype, &tpi_offset))) return result;
-    if (cv_reftype->generic.id != LF_FIELDLIST_V2) return PDB_REPORT_UNEXPECTED("list", cv_reftype->generic.id);
+    if (cv_reftype->generic.id != LF_FIELDLIST_V2)
+    {
+        pdb_reader_free(pdb, cv_reftype);
+        return PDB_REPORT_UNEXPECTED("list", cv_reftype->generic.id);
+    }
     start = ptr = (const unsigned char *)cv_reftype->fieldlist.list;
     last = (const unsigned char *)cv_reftype + sizeof(cv_reftype->generic.id) + cv_reftype->generic.len;
 
@@ -3309,7 +3343,11 @@ static enum pdb_result pdb_reader_TPI_fillin_UDTlist(struct pdb_reader *pdb, sym
             break;
 
         case LF_INDEX_V2:
-            if ((result = pdb_reader_TPI_fillin_UDTlist(pdb, container_symref, cv_field->index_v2.ref, where, tfp))) return result;
+            if ((result = pdb_reader_TPI_fillin_UDTlist(pdb, container_symref, cv_field->index_v2.ref, where, tfp)))
+            {
+                pdb_reader_free(pdb, cv_reftype);
+                return result;
+            }
             length = sizeof(cv_field->index_v2);
             break;
 
@@ -3568,7 +3606,11 @@ static enum method_result pdb_reader_TPI_field_request(struct pdb_reader *pdb, s
     walker.offset = entry->stream_offset;
 
     if ((result = pdb_reader_alloc(pdb, entry->action_length, (void**)&cv_field))) return MR_FAILURE;
-    if ((result = pdb_reader_read_from_stream(pdb, &walker, cv_field, entry->action_length, &num_read))) return MR_FAILURE;
+    if ((result = pdb_reader_read_from_stream(pdb, &walker, cv_field, entry->action_length, &num_read)))
+    {
+        pdb_reader_free(pdb, cv_field);
+        return MR_FAILURE;
+    }
     if (num_read == entry->action_length)
     {
         switch (cv_field->generic.id)
@@ -3863,7 +3905,7 @@ static enum pdb_result pdb_reader_top_fill_in(struct pdb_reader *pdb, struct pdb
         for (i = 0; !result && i < compiland->num_shadow_entries; i++)
         {
             /* FIXME for now this requires loading all corresponding symt... */
-            if (!(result = pdb_reader_ensure_compiland_symbol_present(pdb, compiland - pdb->compilands,
+            if (!(result = pdb_reader_ensure_compiland_symbol_present(pdb, compiland,
                                                                       compiland->shadow_entries[i].stream_offset, &symref)) &&
                 ids)
             {
@@ -5209,10 +5251,9 @@ static enum pdb_result pdb_reader_compiland_lookup_shadow_entry(struct pdb_reade
     return R_PDB_SUCCESS;
 }
 
-static enum pdb_result pdb_reader_ensure_compiland_symbol_present(struct pdb_reader *pdb, unsigned compiland_index, pdbsize_t stream_offset, symref_t *symref)
+static enum pdb_result pdb_reader_ensure_compiland_symbol_present(struct pdb_reader *pdb, struct pdb_compiland *compiland, pdbsize_t stream_offset, symref_t *symref)
 {
     enum pdb_result result;
-    struct pdb_compiland *compiland;
     struct pdb_compiland_shadow_entry *found;
     struct pdb_reader_walker walker;
     union codeview_symbol *cv_symbol;
@@ -5221,10 +5262,7 @@ static enum pdb_result pdb_reader_ensure_compiland_symbol_present(struct pdb_rea
     symref_t type_symref, compiland_symref;
     struct symref_code code;
 
-    if (compiland_index > pdb->num_compilands) return R_PDB_INVALID_PDB_FILE;
-    compiland = &pdb->compilands[compiland_index];
-
-    if ((result = pdb_reader_encode_symref(pdb, symref_code_init_from_compiland(&code, compiland_index), &compiland_symref)))
+    if ((result = pdb_reader_encode_symref(pdb, symref_code_init_from_compiland(&code, compiland - pdb->compilands), &compiland_symref)))
         return result;
     if ((result = pdb_reader_compiland_lookup_shadow_entry(pdb, compiland, stream_offset, &found))) return result;
     if (found->symt)
@@ -5347,7 +5385,7 @@ static enum pdb_result pdb_reader_lookup_top_symbol_by_segment_offset(struct pdb
         }
         if (best)
         {
-            result = pdb_reader_ensure_compiland_symbol_present(pdb, compiland_index, best->stream_offset, symref);
+            result = pdb_reader_ensure_compiland_symbol_present(pdb, compiland, best->stream_offset, symref);
             return result;
         }
     }
@@ -5363,6 +5401,34 @@ static enum pdb_result pdb_reader_lookup_top_symbol_by_segment_offset(struct pdb
         }
     }
     return R_PDB_NOT_FOUND;
+}
+
+static enum pdb_result pdb_reader_lookup_top_symbol_by_codeview_symbol_reference(struct pdb_reader *pdb, union codeview_symbol *cv_symbol,
+                                                                                 symref_t *symref)
+{
+    enum pdb_result result;
+    struct pdb_reader_walker walker;
+    struct pdb_compiland *compiland;
+    struct pdb_compiland_shadow_entry *shadow = NULL;
+    union codeview_symbol compiland_cv_symbol;
+    BOOL refok;
+
+    if (!cv_symbol->refsym2_v3.imod || cv_symbol->refsym2_v3.imod > pdb->num_compilands) return R_PDB_INVALID_ARGUMENT;
+    compiland = &pdb->compilands[cv_symbol->refsym2_v3.imod - 1];
+
+    /* check if referenced symbol corresponds to ref */
+    if ((result = pdb_reader_walker_init(pdb, compiland->compiland_stream_id, &walker))) return result;
+    walker.offset = cv_symbol->refsym2_v3.ibSym;
+    if ((result = pdb_reader_read_partial_codeview_symbol(pdb, &walker, &compiland_cv_symbol))) return result;
+    /* S_DATAREF */
+    refok = (cv_symbol->generic.id == S_PROCREF || cv_symbol->generic.id == S_LPROCREF) &&
+        (compiland_cv_symbol.generic.id == S_GPROC32 || compiland_cv_symbol.generic.id == S_LPROC32);
+    if (!refok)
+        WARN("Strange reference from %x to %x ref\n", cv_symbol->generic.id, compiland_cv_symbol.generic.id);
+
+    if ((result = pdb_reader_compiland_lookup_shadow_entry(pdb, compiland, cv_symbol->refsym2_v3.ibSym, &shadow)))
+        return result;
+    return pdb_reader_ensure_compiland_symbol_present(pdb, compiland, cv_symbol->refsym2_v3.ibSym, symref);
 }
 
 static enum method_result pdb_method_lookup_symbol_by_address(struct module_format *modfmt, DWORD_PTR address, symref_t *symref)
@@ -5383,55 +5449,12 @@ static enum method_result pdb_method_lookup_symbol_by_address(struct module_form
     return pdb_method_result(result);
 }
 
-static enum pdb_result pdb_reader_dereference_procedure(struct pdb_reader *pdb, unsigned compiland_id, pdbsize_t stream_offset,
-                                                        unsigned *segment, unsigned *offset)
-{
-    enum pdb_result result;
-    struct pdb_reader_walker walker;
-    union codeview_symbol cv_symbol;
-    unsigned stream_id;
-
-    if (!compiland_id || compiland_id > pdb->num_compilands) return R_PDB_INVALID_ARGUMENT;
-    compiland_id--;
-    stream_id = pdb->compilands[compiland_id].compiland_stream_id;
-
-    if ((result = pdb_reader_walker_init(pdb, stream_id, &walker))) return result;
-    walker.offset = stream_offset;
-    if ((result = pdb_reader_read_partial_codeview_symbol(pdb, &walker, &cv_symbol))) return result;
-    switch (cv_symbol.generic.id)
-    {
-        case S_GPROC32:
-        case S_LPROC32:
-            *segment = cv_symbol.proc_v3.segment;
-            *offset = cv_symbol.proc_v3.offset;
-            break;
-
-        default:
-            PDB_REPORT_UNEXPECTED("codeview symbol-id", cv_symbol.generic.id);
-            /* fall through */
-        case S_OBJNAME:
-        case S_COMPILE:
-        case S_COMPILE2:
-        case S_COMPILE3:
-        case S_BUILDINFO:
-        case S_UDT:
-        case S_UNAMESPACE:
-        case S_GMANPROC:
-        case S_LMANPROC:
-            return R_PDB_NOT_FOUND;
-    }
-
-    return result;
-}
-
 static enum method_result pdb_method_lookup_symbol_by_name(struct module_format *modfmt, const char *name, symref_t *symref)
 {
     enum pdb_result result;
     struct pdb_reader *pdb;
     union codeview_symbol cv_symbol;
     pdbsize_t globals_offset;
-    unsigned segment;
-    unsigned offset;
 
     pdb = pdb_get_current_reader(modfmt);
 
@@ -5447,16 +5470,12 @@ static enum method_result pdb_method_lookup_symbol_by_name(struct module_format 
         return pdb_method_result(pdb_reader_DBI_globals_symref(pdb, globals_offset, symref));
     case S_PROCREF:
     case S_LPROCREF:
-        if ((result = pdb_reader_dereference_procedure(pdb, cv_symbol.refsym2_v3.imod, cv_symbol.refsym2_v3.ibSym,
-                                                       &segment, &offset)))
-        {
+        if ((result = pdb_reader_lookup_top_symbol_by_codeview_symbol_reference(pdb, &cv_symbol, symref)))
             return MR_FAILURE;
-        }
         break;
     default:
         return MR_FAILURE;
     }
-    result = pdb_reader_lookup_top_symbol_by_segment_offset(pdb, segment, offset, symref);
     if (result == R_PDB_SUCCESS) return MR_SUCCESS;
     TRACE("No symbol %s found...\n", name);
     return MR_NOT_FOUND;
@@ -5468,7 +5487,6 @@ static enum method_result pdb_method_enumerate_symbols(struct module_format *mod
     struct pdb_reader *pdb;
     pdbsize_t stream_offset;
     struct pdb_reader_DBI_hash_iterator iter;
-    unsigned segment, offset;
     char *symbol_name;
     symref_t symref;
     /* default is to keep enumerating with this module's symt... as function static variables are still only stored as symt */
@@ -5492,10 +5510,7 @@ static enum method_result pdb_method_enumerate_symbols(struct module_format *mod
                 break;
             case S_PROCREF:
             case S_LPROCREF:
-                if (!(result = pdb_reader_dereference_procedure(pdb, iter.full_cv_symbol->refsym2_v3.imod,
-                                                                iter.full_cv_symbol->refsym2_v3.ibSym,
-                                                                &segment, &offset)))
-                    result = pdb_reader_lookup_top_symbol_by_segment_offset(pdb, segment, offset, &symref);
+                result = pdb_reader_lookup_top_symbol_by_codeview_symbol_reference(pdb, iter.full_cv_symbol, &symref);
                 break;
             default:
                 PDB_REPORT_UNEXPECTED("codeview symbol-id", iter.full_cv_symbol->generic.id);

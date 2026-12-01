@@ -187,6 +187,7 @@ static void *working_set_limit   = (void *)0x7fff0000;
 #endif
 
 static void *host_addr_space_limit;  /* top of the host virtual address space */
+static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in wow64 */
 
 static struct file_view *arm64ec_view;
 
@@ -237,6 +238,7 @@ static int uffd_fd, pagemap_fd;
 static struct file_view *view_block_start, *view_block_end, *next_free_view;
 static const size_t view_block_size = 0x100000;
 static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
+static BOOL write_exec_disallowed;  /* whether PROT_WRITE | PROT_EXEC is disallowed by the OS */
 static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
 
 static UINT_PTR *mem_areas;
@@ -252,6 +254,21 @@ enum area_state
     AREA_ALLOCATED, /* reserved and allocated to a view */
 };
 
+/* reserved area allocation ranges */
+struct alloc_range
+{
+    void *start;
+    void *end;
+};
+
+#ifdef _WIN64
+static struct alloc_range low_range  = { (void *)0x10000, (void *)0x200000000 };
+static struct alloc_range high_range = { (void *)0x7ff600000000, (void *)0x7ff600000000 };
+#else
+static struct alloc_range low_range  = { (void *)0x10000, (void *)0x40000000 };
+static struct alloc_range high_range = { (void *)0x7f000000, (void *)0x7fff0000 };
+#endif
+
 
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
 {
@@ -263,11 +280,18 @@ static inline BOOL is_vprot_exec_write( BYTE vprot )
     return (vprot & VPROT_EXEC) && (vprot & (VPROT_WRITE | VPROT_WRITECOPY));
 }
 
-/* address-space layout randomization */
-static inline BOOL use_aslr(void)
+static inline BOOL needs_force_exec( const void *addr )
 {
-    return (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) &&
-           (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE);
+    return force_exec_prot && (UINT_PTR)addr <= limit_4g - 1;
+}
+
+/* check if a write or exec fault can be caused by write+exec being disallowed */
+static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
+{
+    if (!write_exec_disallowed) return FALSE;
+    if (!(vprot & (VPROT_WRITE | VPROT_WRITECOPY))) return FALSE;  /* not writable */
+    if (vprot & VPROT_EXEC) return TRUE;  /* explicit exec */
+    return needs_force_exec( addr ) && (vprot & VPROT_READ); /* forced exec */
 }
 
 /* mmap() anonymous memory at a fixed address */
@@ -854,9 +878,8 @@ static BYTE get_host_page_vprot( const void *addr )
  *
  * Return the size of the region with equal masked vprot byte.
  * Also return the protections for the first page.
- * The function assumes that base and size are page aligned,
- * base + size does not wrap around and the range is within view so
- * vprot bytes are allocated for the range. */
+ * The function assumes that base and size are page aligned.
+ */
 static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
 {
     static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
@@ -874,11 +897,20 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
 
 #ifdef _WIN64
-    vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift] + (curr_idx & pages_vprot_mask);
+    if (!(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
+    {
+        *vprot = 0;
+        curr_idx = (curr_idx & ~pages_vprot_mask) + pages_vprot_mask + 1;
+    }
+    else
+    {
+        vprot_ptr += curr_idx & pages_vprot_mask;
+        *vprot = *vprot_ptr;
+    }
 #else
     vprot_ptr = pages_vprot + curr_idx;
-#endif
     *vprot = *vprot_ptr;
+#endif
 
     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
      * so we don't have to worry about crossing the boundary on unaligned idx values. */
@@ -888,10 +920,15 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
 
     vprot_word = word_from_byte * *vprot;
     mask_word = word_from_byte * mask;
-    for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
+    while (curr_idx < end_idx)
     {
 #ifdef _WIN64
-        if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
+        if (!(curr_idx & pages_vprot_mask) && !(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
+        {
+            if (*vprot & mask) return (curr_idx - start_idx) << page_shift;
+            curr_idx += pages_vprot_mask + 1;
+            continue;
+        }
 #endif
         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
         {
@@ -899,6 +936,8 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
                 if ((*vprot ^ *vprot_ptr) & mask) break;
             return (curr_idx - start_idx) << page_shift;
         }
+        curr_idx += sizeof(UINT_PTR);
+        vprot_ptr += sizeof(UINT_PTR);
     }
     return size;
 }
@@ -928,6 +967,32 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
 
 
 /***********************************************************************
+ *           reset_page_vprot
+ *
+ * Reset a range of page protection bytes to zero.
+ */
+static void reset_page_vprot( const void *addr, size_t size )
+{
+    size_t idx = (size_t)addr >> page_shift;
+    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+
+#ifdef _WIN64
+    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+    {
+        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+        if (pages_vprot[idx >> pages_vprot_shift])
+            memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, dir_size );
+        idx += dir_size;
+    }
+    if (pages_vprot[idx >> pages_vprot_shift])
+        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), 0, end - idx );
+#else
+    memset( pages_vprot + idx, 0, end - idx );
+#endif
+}
+
+
+/***********************************************************************
  *           set_page_vprot_bits
  *
  * Set or clear bits in a range of page protection bytes.
@@ -940,11 +1005,34 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
 #ifdef _WIN64
     for ( ; idx < end; idx++)
     {
-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
-        *ptr = (*ptr & ~clear) | set;
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
+        if (!ptr || !ptr[idx & pages_vprot_mask]) continue;
+        ptr[idx & pages_vprot_mask] = (ptr[idx & pages_vprot_mask] & ~clear) | set;
     }
 #else
-    for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+    for ( ; idx < end; idx++) if (pages_vprot[idx]) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+#endif
+}
+
+
+/***********************************************************************
+ *           set_page_vprot_default
+ *
+ * Set a default value for page protection bytes that are not set yet.
+ */
+static void set_page_vprot_default( const void *addr, size_t size, BYTE vprot )
+{
+    size_t idx = (size_t)addr >> page_shift;
+    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+
+#ifdef _WIN64
+    for ( ; idx < end; idx++)
+    {
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+        if (!*ptr) *ptr = vprot;
+    }
+#else
+    for ( ; idx < end; idx++) if (!pages_vprot[idx]) pages_vprot[idx] = vprot;
 #endif
 }
 
@@ -963,9 +1051,9 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
 
     for ( ; idx < end; idx++)
     {
-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
-        if (!is_vprot_exec_write( *ptr )) continue;
-        *ptr |= VPROT_WRITEWATCH;
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
+        if (!ptr || !is_vprot_exec_write( ptr[idx & pages_vprot_mask] )) continue;
+        ptr[idx & pages_vprot_mask] |= VPROT_WRITEWATCH;
         ret = TRUE;
     }
 #endif
@@ -1315,7 +1403,8 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
         {
             struct file_view *view = WINE_RB_ENTRY_VALUE( first, struct file_view, entry );
             if ((start = try_map_free_area( max( (char *)base, (char *)view->base + view->size ),
-                                            (char *)start + size, step, start, size, unix_prot ))) break;
+                                            (char *)start + size, step, start, size, unix_prot )))
+                return start;
             start = ROUND_ADDR( (char *)view->base - size, align_mask );
             /* stop if remaining space is not large enough */
             if (!start || start >= end || start < base) return NULL;
@@ -1330,22 +1419,57 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
         while (first)
         {
             struct file_view *view = WINE_RB_ENTRY_VALUE( first, struct file_view, entry );
-            if ((start = try_map_free_area( start, min( end, view->base ), step,
-                                            start, size, unix_prot ))) break;
+            if ((start = try_map_free_area( start, min( end, view->base ), step, start, size, unix_prot )))
+                return start;
             start = ROUND_ADDR( (char *)view->base + view->size + align_mask, align_mask );
             /* stop if remaining space is not large enough */
             if (!start || start >= end || (char *)end - (char *)start < size) return NULL;
             first = rb_next( first );
         }
     }
+    return try_map_free_area( base, end, step, start, size, unix_prot );
+}
 
-    if (!first)
-        start = try_map_free_area( base, end, step, start, size, unix_prot );
 
-    if (!start)
-        ERR( "couldn't map free area in range %p-%p, size %p\n", base, end, (void *)size );
+/***********************************************************************
+ *           alloc_free_area
+ *
+ * Alloc memory from a free area inside the specified range.
+ * virtual_mutex must be held by caller.
+ */
+static void *alloc_free_area( void *limit_low, void *limit_high, size_t size, int top_down,
+                              int unix_prot, size_t align_mask )
+{
+    void *start, *end, *ptr = NULL;
+    unsigned int area;
 
-    return start;
+    limit_low = (void *)ROUND_SIZE( 0, limit_low, align_mask );
+    limit_high = ROUND_ADDR( limit_high, host_page_mask );
+
+    if (top_down)
+    {
+        end = limit_high;
+        for (area = find_mem_area( end ); end > limit_low; end = mem_area_end( --area ))
+        {
+            if (mem_area_state( area ) != AREA_FREE) continue;
+            start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
+            if (start >= end || (char *)end - (char *)start < size) continue;
+            if ((ptr = map_free_area( start, end, size, top_down, unix_prot, align_mask ))) return ptr;
+        }
+    }
+    else
+    {
+        start = limit_low;
+        for (area = find_mem_area( start ); start < limit_high; start = mem_area_base( ++area ))
+        {
+            if (mem_area_state( area ) != AREA_FREE) continue;
+            start = ROUND_ADDR( (char *)start + align_mask, align_mask );
+            end = min( limit_high, mem_area_end( area ));
+            if (start >= end || (char *)end - (char *)start < size) continue;
+            if ((ptr = map_free_area( start, end, size, top_down, unix_prot, align_mask ))) return ptr;
+        }
+    }
+    return NULL;
 }
 
 #ifndef _WIN64
@@ -1382,7 +1506,8 @@ static void free_reserved_memory( void *start, void *end )
  */
 static void virtual_release_address_space(void)
 {
-    free_reserved_memory( (char *)0x20000000, (char *)0x7f000000 );
+    low_range.end = (void *)0x20000000;
+    free_reserved_memory( low_range.end, high_range.start );
 }
 
 #endif  /* _WIN64 */
@@ -1469,7 +1594,7 @@ static void unregister_view( struct file_view *view )
 static void delete_view( struct file_view *view ) /* [in] View */
 {
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
-    set_page_vprot( view->base, view->size, 0 );
+    reset_page_vprot( view->base, view->size );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
     unregister_view( view );
     free_view( view );
@@ -1512,10 +1637,6 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
         delete_view( view );
     }
 
-    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
-
-    /* Create the view structure */
-
     if (!(view = alloc_view()))
     {
         FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
@@ -1526,7 +1647,16 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->size    = size;
     view->protect = vprot;
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
-    set_page_vprot( base, size, vprot );
+
+    if (vprot & VPROT_COMMITTED)
+    {
+        if (!alloc_pages_vprot( base, size ))
+        {
+            free_view( view );
+            return STATUS_NO_MEMORY;
+        }
+        set_page_vprot( base, size, vprot );
+    }
 
     register_view( view );
     kernel_writewatch_register_range( view, view->base, view->size );
@@ -1608,7 +1738,10 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
-    if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+    if (write_exec_disallowed && (unix_prot & PROT_WRITE))
+        return mprotect( base, size, unix_prot & ~PROT_EXEC );
+
+    if (needs_force_exec( base ) && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
         if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
@@ -1659,6 +1792,7 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 {
     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
     {
+        set_page_vprot_default( base, size, vprot | VPROT_WRITEWATCH );
         /* each page may need different protections depending on write watch flag */
         set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
     }
@@ -1693,6 +1827,7 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
+    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
 }
@@ -1821,6 +1956,86 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
 }
 
 /***********************************************************************
+ *           alloc_reserved_area
+ *
+ * Allocate memory from a reserved area.
+ * virtual_mutex must be held by caller.
+ */
+static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size, int top_down,
+                                  int unix_prot, size_t align_mask )
+{
+#ifdef _WIN64
+    const size_t reserve_size = limit_4g;
+    void *ret;
+    unsigned int area;
+
+    if (size >= reserve_size) return NULL;
+
+    if (top_down) for (;;)
+    {
+        static void *hint = (void *)~0ul;
+        void *low = max( limit_low, high_range.start );
+        void *high = min( limit_high, high_range.end );
+
+        if (high <= low_range.end) break;
+        if (high <= limit_low) break;
+
+        if ((ret = map_reserved_area( low, min( high, hint ), size, top_down, unix_prot, align_mask )))
+            return ret;
+        if (high_range.end > hint &&
+            (ret = map_reserved_area( low, high, size, top_down, unix_prot, align_mask )))
+            return ret;
+
+        if (limit_high < high_range.start) return NULL;
+        if (limit_low >= high_range.start) return NULL;
+        if ((UINT_PTR)high_range.start <= (UINT_PTR)host_addr_space_limit / 2) return NULL;
+
+        TRACE( "reserving %p-%p\n", (char *)high_range.start - reserve_size, high_range.start );
+        reserve_area( (char *)high_range.start - reserve_size, high_range.start );
+        area = find_mem_area( high_range.start );
+        hint = mem_area_end( area );
+        high_range.start = (char *)high_range.start - reserve_size;
+    }
+    else for (;;)
+    {
+        static void *hint;
+        void *low = max( limit_low, low_range.start );
+        void *high = min( limit_high, low_range.end );
+
+        if (low >= high_range.start) break;
+        if (low >= limit_high) break;
+
+        if ((ret = map_reserved_area( max( low, hint), high, size, top_down, unix_prot, align_mask )))
+            return ret;
+        if (low_range.start < hint &&
+            (ret = map_reserved_area( low, high, size, top_down, unix_prot, align_mask )))
+            return ret;
+
+        if (limit_low > low_range.end) return NULL;
+        if (limit_high <= low_range.end) return NULL;
+        if ((UINT_PTR)low_range.end >= (UINT_PTR)host_addr_space_limit / 2) return NULL;
+
+        TRACE( "reserving %p-%p\n", low_range.end, (char *)low_range.end + reserve_size );
+        reserve_area( low_range.end, (char *)low_range.end + reserve_size );
+        area = find_mem_area( low_range.end );
+        hint = mem_area_base( area );
+        low_range.end = (char *)low_range.end + reserve_size;
+    }
+#else
+    if (top_down)
+    {
+        if (limit_high == user_space_limit) limit_high = high_range.end;
+    }
+    else
+    {
+        if (limit_low == address_space_start) limit_low = low_range.start;
+    }
+#endif
+    return map_reserved_area( limit_low, limit_high, size, top_down, unix_prot, align_mask );
+}
+
+
+/***********************************************************************
  *           map_fixed_area
  *
  * Map a memory area at a fixed address.
@@ -1902,8 +2117,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
 
+        if (vprot & VPROT_COMMITTED)
+        {
+            if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+            set_vprot( view, base, size, vprot );
+        }
         view->protect = vprot | VPROT_PLACEHOLDER;
-        set_vprot( view, base, size, vprot );
         if (vprot & VPROT_WRITEWATCH)
         {
             kernel_writewatch_register_range( view, base, size );
@@ -1938,16 +2157,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+        if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
 
-        if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
         }
         else if (start > address_space_start || end < host_addr_space_limit || top_down)
         {
-            if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+            if (!(ptr = alloc_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
                 return STATUS_NO_MEMORY;
-            TRACE( "got mem with map_free_area %p-%p\n", ptr, (char *)ptr + size );
+            TRACE( "got mem in free area %p-%p\n", ptr, (char *)ptr + size );
         }
         else
         {
@@ -2059,8 +2279,6 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
     {
         size = 0;
 
-        *vprot = get_page_vprot( base );
-
         SERVER_START_REQ( get_mapping_committed_range )
         {
             req->base   = wine_server_client_ptr( view->base );
@@ -2068,15 +2286,13 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
             if (!wine_server_call( req ))
             {
                 size = min( reply->size, max_size );
-                if (reply->committed)
-                {
-                    *vprot |= VPROT_COMMITTED;
-                    set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
-                }
+                if (reply->committed && alloc_pages_vprot( base, size ))
+                    set_page_vprot_default( base, size, view->protect | VPROT_COMMITTED );
             }
         }
         SERVER_END_REQ;
 
+        *vprot = get_page_vprot( base );
         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
     }
     else size = min( view->size - offset, max_size );
@@ -2103,7 +2319,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     else host_end = ROUND_ADDR( base + size, host_page_mask );
 
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
-    set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+    reset_page_vprot( base, size );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
     return STATUS_SUCCESS;
 }
@@ -2188,7 +2404,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
     }
 
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
-    set_page_vprot( view->base, view->size, 0 );
+    reset_page_vprot( view->base, view->size );
     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
     return STATUS_SUCCESS;
 }
@@ -2235,7 +2451,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     status = remove_pages_from_view( view, base, size );
     if (!status)
     {
-        set_page_vprot( base, size, 0 );
+        reset_page_vprot( base, size );
         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
     }
@@ -2407,6 +2623,21 @@ static void *get_host_addr_space_limit(void)
     anon_mmap_tryfixed( address_space_limit, host_page_size, PROT_NONE, MAP_NORESERVE );
     return address_space_limit;
 #endif
+}
+
+/***********************************************************************
+ *           is_write_exec_disallowed
+ */
+static BOOL is_write_exec_disallowed( void *addr )
+{
+    if (mprotect( addr, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC ))
+    {
+        if (errno != EACCES) return FALSE;
+        TRACE( "W^X detected, enabling workarounds\n" );
+        return TRUE;
+    }
+    mprotect( addr, host_page_size, PROT_READ | PROT_WRITE );
+    return FALSE;
 }
 
 #ifdef __aarch64__
@@ -2968,54 +3199,61 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
                                 ULONG_PTR limit_low, ULONG_PTR limit_high, ULONG alloc_type )
 {
     unsigned int vprot = SEC_IMAGE | SEC_FILE | VPROT_COMMITTED | VPROT_READ | VPROT_EXEC | VPROT_WRITECOPY;
-    void *base;
+    client_ptr_t base;
     NTSTATUS status;
-    ULONG_PTR start, end;
-    BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
-                    (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
 
     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
 
     /* first try the specified base */
 
-    if (image_info->map_addr)
+    if (!(base = image_info->map_addr))
     {
-        base = wine_server_get_ptr( image_info->map_addr );
-        if ((ULONG_PTR)base != image_info->map_addr) base = NULL;
+        switch (mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_FORCE_RELOCATE_IMAGES_MASK)
+        {
+        case PROCESS_CREATION_MITIGATION_POLICY_FORCE_RELOCATE_IMAGES_ALWAYS_ON:
+            if ((image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED) &&
+                (image_info->contains_code ||
+                 !(main_image_info.ImageFlags & IMAGE_FLAGS_ImageDynamicallyRelocated)))
+                base = image_info->base;
+            break;
+        case PROCESS_CREATION_MITIGATION_POLICY_FORCE_RELOCATE_IMAGES_ALWAYS_ON_REQ_RELOCS:
+            if (image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED)
+                return STATUS_ILLEGAL_DLL_RELOCATION;
+            break;
+        case PROCESS_CREATION_MITIGATION_POLICY_FORCE_RELOCATE_IMAGES_ALWAYS_OFF:
+            base = image_info->base;
+            break;
+        default:
+            if ((image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED) ||
+                !(image_info->dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) ||
+                !(main_image_info.ImageFlags & IMAGE_FLAGS_ImageDynamicallyRelocated))
+                base = image_info->base;
+            break;
+        }
     }
-    else
+    if (base && (ULONG_PTR)base == base)
     {
-        base = wine_server_get_ptr( image_info->base );
-        if ((ULONG_PTR)base != image_info->base) base = NULL;
-    }
-    if (base)
-    {
-        status = map_view( view_ret, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+        status = map_view( view_ret, wine_server_get_ptr( base ), size,
+                           alloc_type, vprot, limit_low, limit_high, 0 );
         if (!status) return status;
     }
 
     /* then some appropriate address range */
 
-    if (image_info->base >= limit_4g)
+    if (image_info->base < limit_4g)
     {
-        start = max( limit_low, limit_4g );
-        end = limit_high;
-    }
-    else
-    {
-        start = limit_low;
-        end = min( limit_high, get_wow_user_space_limit() );
-    }
-    if (start < end && (start != limit_low || end != limit_high))
-    {
-        status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0, vprot, start, end, 0 );
-        if (!status) return status;
+        ULONG_PTR end = min( limit_4g - 1, get_wow_user_space_limit() );
+        if (limit_low < end && end < limit_high)
+        {
+            status = map_view( view_ret, NULL, size, 0, vprot, limit_low, end, 0 );
+            if (!status) return status;
+        }
     }
 
     /* then any suitable address */
 
-    return map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0, vprot, limit_low, limit_high, 0 );
+    return map_view( view_ret, NULL, size, 0, vprot, limit_low, limit_high, 0 );
 }
 
 
@@ -3054,7 +3292,6 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
      * The first exe and its builtins are mapped before the peb exists. */
     if ((!peb || peb->OSMajorVersion > 5) &&
         !pe_mapping->image.map_addr &&
-        (pe_mapping->image.image_charact & IMAGE_FILE_DLL) &&
         (pe_mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated))
     {
         SERVER_START_REQ( get_image_map_address )
@@ -3217,7 +3454,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (res == STATUS_SUCCESS)
     {
         /* file mappings must always be accessible */
-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+        mprotect_range( view->base, view->size, vprot | VPROT_COMMITTED, 0 );
 
         SERVER_START_REQ( map_view )
         {
@@ -3286,16 +3523,17 @@ void virtual_init(void)
             addr = low_64k;
         }
         set_mem_area_state( addr, size, AREA_RESERVED );
-    }
-    else if (is_win64)
-    {
-        reserve_area( (void *)0x00010000, (void *)0x200000000 );
+
+        if (addr < high_range.start) low_range.end = max( (char *)low_range.end, (char *)addr + size );
     }
     else
     {
-        reserve_area( (void *)0x00010000, (void *)0x40000000 );
-        reserve_area( (void *)0x7f000000, (void *)0x7fff0000 );
+        reserve_area( low_range.start, low_range.end );
+        if (!is_win64) reserve_area( high_range.start, high_range.end );
     }
+
+    if (high_range.start > host_addr_space_limit)
+        high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
 
 #ifdef _WIN64
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
@@ -3308,6 +3546,8 @@ void virtual_init(void)
     view_block_start = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
     view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
     assert( view_block_start != MAP_FAILED );
+
+    write_exec_disallowed = is_write_exec_disallowed( view_block_start );
     wine_rb_init( &views_tree, compare_view );
     kernel_writewatch_init();
 }
@@ -3651,19 +3891,7 @@ static BOOL force_laa(void)
 /* enable use of a large address space when allowed by the application */
 static void set_large_address_space(void)
 {
-    if (is_machine_64bit( main_image_info.Machine ))
-    {
-        void *start = (void *)0x7ff000000000;
-        void *end = (void *)0x7ff600000000;
-
-        if (start > host_addr_space_limit)
-        {
-            end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
-            start = (char *)end - limit_4g;
-        }
-        reserve_area( start, end );
-        return;
-    }
+    if (is_machine_64bit( main_image_info.Machine )) return;
 
     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
     {
@@ -3695,6 +3923,72 @@ static void set_large_address_space(void)
         return;
     }
     user_space_limit = working_set_limit = address_space_limit;
+}
+
+/* initialize DEP flags */
+static void set_data_execution_prevention(void)
+{
+    ULONG flags = MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT;
+
+    if (is_machine_64bit( main_image_info.Machine )) return;  /* DEP is always enabled on 64-bit */
+
+    if (!(mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE)) return;
+    if (!(mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_DEP_ATL_THUNK_ENABLE))
+        flags |= MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION;
+
+    NtSetInformationProcess( GetCurrentProcess(), ProcessExecuteFlags, &flags, sizeof(flags) );
+}
+
+/* randomize address space layout after the main exe is loaded */
+static void randomize_address_space(void)
+{
+    UINT random[2];
+    UINT_PTR offset;
+
+    switch (mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_MASK)
+    {
+    case PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_OFF:
+        return;
+    case PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_ON:
+        break;
+    default:
+        if (main_image_info.ImageCharacteristics & IMAGE_FILE_RELOCS_STRIPPED) return;
+        if (!(main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)) return;
+        break;
+    }
+
+    get_random( random, sizeof(random) );
+
+    /* randomize low range */
+
+    offset = random[0] >> 8;
+    switch (mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_MASK)
+    {
+    default:
+        if (!(main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA)) break;
+        /* fall through */
+    case PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_ON:
+        if (is_machine_64bit( main_image_info.Machine )) offset = limit_4g + ((ULONG_PTR)random[0] << 8);
+        break;
+    case PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF:
+        break;
+    }
+    offset &= (ULONG_PTR)host_addr_space_limit >> 2;
+    low_range.start = (char *)address_space_start + (offset & ~granularity_mask);
+    low_range.end = max( low_range.start, low_range.end );
+
+    /* randomize high range */
+
+    if (is_win64)
+    {
+        offset = random[1];
+        top_down_wow_offset = (random[1] >> 8) & ~granularity_mask;
+    }
+    else offset = random[1] >> 8;
+
+    high_range.end = (char *)high_range.end - (offset & ~granularity_mask);
+    high_range.start = min( high_range.start, high_range.end );
+    TRACE( "low %p high %p\n", low_range.start, high_range.end );
 }
 
 
@@ -3738,19 +4032,17 @@ void virtual_alloc_first_teb(void)
     unsigned int status;
     struct file_view *view;
     struct thread_data *data = get_thread_data();
-    ULONG_PTR limit_low = 0, limit_high = 0;
 
     set_large_address_space();
+    set_data_execution_prevention();
+    randomize_address_space();
 
     teb_block_size = ROUND_SIZE( 0, sizeof(TEB), page_mask );
     if (is_wow64()) teb_block_size += ROUND_SIZE( 0, sizeof(WOW_TEB), page_mask );
     teb_block_size += page_size;  /* for debug info */
 
-    if (user_space_wow_limit) limit_high = user_space_wow_limit & ~granularity_mask;
-    else if (use_aslr()) limit_low = limit_4g;
-
-    status = map_view( &view, NULL, 16 * teb_block_size, 0,
-                       VPROT_READ | VPROT_WRITE, limit_low, limit_high, 0 );
+    status = map_view( &view, NULL, 16 * teb_block_size, 0, VPROT_READ | VPROT_WRITE,
+                       0, user_space_wow_limit & ~granularity_mask, 0 );
     assert( !status );
     teb_block = view->base;
     teb_block_pos = 14;
@@ -3795,13 +4087,9 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
         if (!teb_block_pos)
         {
             struct file_view *view;
-            ULONG_PTR limit_low = 0, limit_high = 0;
 
-            if (user_space_wow_limit) limit_high = user_space_wow_limit & ~granularity_mask;
-            else if (use_aslr()) limit_low = limit_4g;
-
-            if ((status = map_view( &view, NULL, 32 * teb_block_size, 0,
-                                    VPROT_READ | VPROT_WRITE, limit_low, limit_high, 0 )))
+            if ((status = map_view( &view, NULL, 32 * teb_block_size, 0, VPROT_READ | VPROT_WRITE,
+                                    0, user_space_wow_limit & ~granularity_mask, 0 )))
             {
                 server_leave_uninterrupted_section( &virtual_mutex, &sigset );
                 return status;
@@ -3902,14 +4190,7 @@ void virtual_free_thread_data( struct thread_data *data )
 
 #if defined(__i386__) || defined(__x86_64__)
 
-struct ldt_copy
-{
-    unsigned int    base[LDT_SIZE];
-    struct ldt_bits bits[LDT_SIZE];
-};
-C_ASSERT( sizeof(struct ldt_copy) == 8 * LDT_SIZE );
-
-static struct ldt_copy *ldt_copy;
+static struct ldt_bits *ldt_copy;
 
 UINT ldt_bitmap[LDT_SIZE / 32] = { ~0u };
 
@@ -3924,7 +4205,7 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
     {
         struct file_view *view;
 
-        if (map_view( &view, NULL, sizeof(*ldt_copy), MEM_TOP_DOWN,
+        if (map_view( &view, NULL, sizeof(ldt_copy[0]) * LDT_SIZE, MEM_TOP_DOWN,
                       VPROT_COMMITTED | VPROT_READ | VPROT_WRITE,
                       is_win64 ? limit_2g : 0, limit_4g, 0 )) return 0;
         ldt_copy = view->base;
@@ -3933,11 +4214,11 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
     }
 
     ldt_set_entry( sel, entry );
-    ldt_copy->base[index]             = ldt_get_base( entry );
-    ldt_copy->bits[index].limit       = entry.LimitLow | (entry.HighWord.Bits.LimitHi << 16);
-    ldt_copy->bits[index].type        = entry.HighWord.Bits.Type;
-    ldt_copy->bits[index].granularity = entry.HighWord.Bits.Granularity;
-    ldt_copy->bits[index].default_big = entry.HighWord.Bits.Default_Big;
+    ldt_copy[index].base        = ldt_get_base( entry );
+    ldt_copy[index].limit       = entry.LimitLow | (entry.HighWord.Bits.LimitHi << 16);
+    ldt_copy[index].type        = entry.HighWord.Bits.Type;
+    ldt_copy[index].granularity = entry.HighWord.Bits.Granularity;
+    ldt_copy[index].default_big = entry.HighWord.Bits.Default_Big;
     ldt_bitmap[index / 32] |= 1u << (index & 31);
     return sel;
 }
@@ -3948,17 +4229,12 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
 NTSTATUS ldt_get_entry( WORD sel, CLIENT_ID client_id, LDT_ENTRY *entry )
 {
     NTSTATUS status = STATUS_SUCCESS;
-    unsigned int base = 0;
     struct ldt_bits bits = { 0 };
     unsigned int idx = sel >> 3;
 
     if (HandleToULong(client_id.UniqueProcess) == pid)
     {
-        if (ldt_copy)
-        {
-            base = ldt_copy->base[idx];
-            bits = ldt_copy->bits[idx];
-        }
+        if (ldt_copy) bits = ldt_copy[idx];
     }
     else
     {
@@ -3979,14 +4255,13 @@ NTSTATUS ldt_get_entry( WORD sel, CLIENT_ID client_id, LDT_ENTRY *entry )
 
         if (!NtReadVirtualMemory( process, &peb32->SpareUlongs[0], &ptr, sizeof(ptr), NULL ) && ptr)
         {
-            struct ldt_copy *ldt = ULongToPtr( ptr );
-            NtReadVirtualMemory( process, &ldt->base[idx], &base, sizeof(base), NULL );
-            NtReadVirtualMemory( process, &ldt->bits[idx], &bits, sizeof(bits), NULL );
+            struct ldt_bits *ldt = ULongToPtr( ptr );
+            NtReadVirtualMemory( process, &ldt[idx], &bits, sizeof(bits), NULL );
         }
         NtClose( process );
     }
 
-    if (base || bits.limit || bits.type) *entry = ldt_make_entry( base, bits );
+    if (bits.base || bits.limit || bits.type) *entry = ldt_make_entry( bits );
     else status = STATUS_UNSUCCESSFUL;
 
     return status;
@@ -4115,7 +4390,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     /* setup no access guard page */
     if (guard_page)
     {
-        set_page_vprot( view->base, host_page_size, 0 );
+        reset_page_vprot( view->base, host_page_size );
         set_page_vprot( (char *)view->base + host_page_size, host_page_size,
                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
         mprotect_range( view->base, 2 * host_page_size , 0, 0 );
@@ -4258,18 +4533,19 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
 static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
 {
     NTSTATUS ret = 0;
+    BYTE vprot = VPROT_READ | VPROT_WRITE | VPROT_COMMITTED;
 
-    set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
-    mprotect_range( page, host_page_size, 0, 0 );
+    alloc_pages_vprot( stack_info->start, page - stack_info->start );
     if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
     {
-        set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
-        mprotect_range( page - host_page_size, host_page_size, 0, 0 );
+        set_page_vprot( page, host_page_size, vprot );
+        set_page_vprot( page - host_page_size, host_page_size, vprot | VPROT_GUARD );
+        mprotect_range( page - host_page_size, host_page_size * 2, 0, 0 );
     }
     else  /* inside guaranteed space -> overflow exception */
     {
         page = stack_info->start + host_page_size;
-        set_page_vprot_bits( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
+        set_page_vprot( page, stack_info->guaranteed, vprot );
         mprotect_range( page, stack_info->guaranteed, 0, 0 );
         ret = STATUS_STACK_OVERFLOW;
     }
@@ -4297,7 +4573,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(__x86_64__)
     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
     {
@@ -4354,6 +4630,11 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
                 mprotect_range( page, host_page_size, 0, 0 );
             }
         }
+        else if (is_write_exec_fault( page, vprot ))
+        {
+            mprotect_range( page, host_page_size, 0, VPROT_EXEC );
+            ret = STATUS_SUCCESS;
+        }
         /* ignore fault if page is writable now */
         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
         {
@@ -4361,8 +4642,16 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
                 ret = STATUS_SUCCESS;
         }
     }
+    else if (err == EXCEPTION_EXECUTE_FAULT)
+    {
+        if (is_write_exec_fault( page, vprot ))
+        {
+            mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
+            ret = STATUS_SUCCESS;
+        }
+    }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(__x86_64__)
 done:
 #endif
     mutex_unlock( &virtual_mutex );
@@ -4836,7 +5125,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (status == STATUS_SUCCESS)
             {
                 base = view->base;
-                if (vprot & VPROT_EXEC || force_exec_prot) mprotect_range( base, size, 0, 0 );
+                if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
             }
         }
     }
@@ -5299,33 +5588,73 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
     }
 #ifdef __i386__
     {
+        char *next, *end;
+        size_t size;
         unsigned int area = find_mem_area( base );
 
-        /* on i386, pretend that space outside of a reserved area is allocated,
-         * so that the app doesn't believe it's fully available */
+        /* on i386, check free space for host allocations so that the app
+         * doesn't believe it's fully available */
+
         if (mem_area_state( area ) != AREA_FREE)
         {
             *region_start = max( *region_start, (char *)mem_area_base( area ));
             *region_end   = min( *region_end, (char *)mem_area_end( area ));
             return NULL;
         }
+        if (mem_area_end( area ) <= address_space_start)
+        {
+            *region_end = min( *region_end, (char *)mem_area_end( area + 1 ));
+            return NULL;
+        }
+
+        end = min( *region_end, (char *)mem_area_end( area ));
 
         /* report the remaining part of the 64K after the view as free */
         if ((UINT_PTR)*region_start & granularity_mask)
         {
-            char *next = (char *)ROUND_ADDR( *region_start, granularity_mask ) + granularity_mask + 1;
+            next = (char *)ROUND_ADDR( *region_start, granularity_mask ) + granularity_mask + 1;
+            if (base < next) goto is_free;
+        }
 
-            if (base < next)
+        next = ROUND_ADDR( base, granularity_mask );
+        size = min( end - next, granularity_mask + 1 );
+        if (anon_mmap_tryfixed( next, size, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
+        {
+            /* not free, look for the next free 64k block */
+            for (next += size; next < end; next += size)
             {
-                *region_end = min( next, *region_end );
-                return NULL;
+                size = min( end - next, granularity_mask + 1 );
+                if (anon_mmap_tryfixed( next, size, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED) continue;
+                munmap( next, size );
+                break;
             }
             *region_start = base;
+            *region_end = next;
+            *fake_reserved = TRUE;
+            return NULL;
         }
-        /* pretend it's allocated */
-        if (mem_area_end( area ) <= address_space_start) area++;
-        *region_end = min( *region_end, (char *)mem_area_end( area ));
-        *fake_reserved = TRUE;
+
+        *region_start = next;
+        munmap( next, size );
+        next += size;
+
+     is_free:
+        /* free region, bisect the total free size */
+        size = end - next;
+        while (size)
+        {
+            if (anon_mmap_tryfixed( next, size, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
+            {
+                munmap( next, size );
+                next += size;
+                size = end - next;
+            }
+            else size = (size / 2) & ~granularity_mask;
+        }
+        /* also include the next area if it's not allocated */
+        if (next == mem_area_end( area ) && mem_area_state( area + 1 ) == AREA_RESERVED)
+            next = mem_area_end( area + 1 );
+        *region_end = min( next, *region_end );
     }
 #endif
     return NULL;
@@ -6380,7 +6709,8 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
         {
             while (pos < *count && addr < end)
             {
-                if (!(get_page_vprot( addr ) & VPROT_WRITEWATCH)) addresses[pos++] = addr;
+                BYTE vprot = get_page_vprot( addr );
+                if (vprot && !(vprot & VPROT_WRITEWATCH)) addresses[pos++] = addr;
                 addr += page_size;
             }
             size = addr - (char *)base;

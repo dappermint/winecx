@@ -1962,10 +1962,12 @@ static void check_device_iface_(int line, HDEVINFO set, SP_DEVINFO_DATA *device,
 
 static void test_device_iface(void)
 {
-    char buffer[200];
+    char buffer[4096] = { 0 };
     SP_DEVICE_INTERFACE_DETAIL_DATA_A *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)buffer;
     SP_DEVINFO_DATA device = {0}, device2 = {sizeof(device2)};
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
+    unsigned int i;
+    CONFIGRET cr;
     BOOL ret;
     HDEVINFO set;
 
@@ -2025,10 +2027,25 @@ static void test_device_iface(void)
     check_device_iface(set, &device, &guid, 1, 0, "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6A55B5A4-3F65-11DB-B704-0011955C2BDB}\\Oogah");
     check_device_iface(set, &device, &guid, 2, 0, NULL);
 
+    cr = CM_Get_Device_Interface_ListA(&guid, NULL, buffer, sizeof(buffer), CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *path = buffer; *path; path = path + strlen(path) + 1, i++)
+    {
+        const char *expected_path;
+
+        if (!i)
+            expected_path = "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6a55b5a4-3f65-11db-b704-0011955c2bdb}";
+        else
+            expected_path = "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6a55b5a4-3f65-11db-b704-0011955c2bdb}\\Oogah";
+        ok(!strcmp(path, expected_path), "Got unexpected path %s.\n", path);
+    }
+
     ret = SetupDiCreateDeviceInterfaceA(set, &device, &guid, "test", 0, &iface);
     ok(ret, "Failed to create interface, error %#lx.\n", GetLastError());
     ok(IsEqualGUID(&iface.InterfaceClassGuid, &guid), "Got unexpected class %s.\n",
             wine_dbgstr_guid(&iface.InterfaceClassGuid));
+    detail->cbSize = sizeof(*detail);
     ok(iface.Flags == 0, "Got unexpected flags %#lx.\n", iface.Flags);
     ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, sizeof(buffer), NULL, NULL);
     ok(ret, "Failed to get interface detail, error %#lx.\n", GetLastError());
@@ -2448,8 +2465,8 @@ static void test_register_device_iface(void)
 static void test_registry_property_a(void)
 {
     static const CHAR bogus[] = "System\\CurrentControlSet\\Enum\\Root\\LEGACY_BOGUS";
+    CHAR buf[64] = "", buf2[MAX_PATH], id[MAX_DEVICE_ID_LEN];
     SP_DEVINFO_DATA device = {sizeof(device)};
-    CHAR buf[64] = "";
     DWORD size, type;
     HDEVINFO set;
     BOOL ret;
@@ -2568,7 +2585,22 @@ todo_wine {
     memset(buf, 0, sizeof(buf));
     ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_CLASSGUID, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
-    ok(!lstrcmpiA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+    ok(!lstrcmpA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+
+    ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+
+    sprintf(buf2, "System\\CurrentControlSet\\Enum\\%s", id);
+    res = RegOpenKeyA(HKEY_LOCAL_MACHINE, buf2, &key);
+    ok(!res, "Failed to open key, error %lu.\n", res);
+
+    /* Registry key value is also lowercased. */
+    size = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    res = RegGetValueA(key, NULL, "ClassGUID", RRF_RT_REG_SZ, NULL, buf, &size);
+    ok(!res, "Failed get key value, error %lu.\n", res);
+    ok(!lstrcmpA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+    RegCloseKey(key);
 
     ret = SetupDiDeleteDeviceInfo(set, &device);
     ok(ret, "Failed to delete device, error %#lx.\n", GetLastError());
@@ -2643,9 +2675,9 @@ todo_wine {
 
 static void test_registry_property_w(void)
 {
+    WCHAR buf[64] = {0}, buf2[MAX_PATH], id[MAX_DEVICE_ID_LEN];
     WCHAR friendly_name[] = {'B','o','g','u','s',0};
     SP_DEVINFO_DATA device = {sizeof(device)};
-    WCHAR buf[64] = {0};
     DWORD size, type, i;
     HDEVINFO set;
     BOOL ret;
@@ -2768,7 +2800,22 @@ todo_wine {
     memset(buf, 0, sizeof(buf));
     ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_CLASSGUID, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
-    ok(!lstrcmpiW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+    ok(!lstrcmpW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+
+    ret = SetupDiGetDeviceInstanceIdW(set, &device, id, sizeof(id), NULL);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+
+    swprintf(buf2, ARRAY_SIZE(buf2), L"System\\CurrentControlSet\\Enum\\%s", id);
+    res = RegOpenKeyW(HKEY_LOCAL_MACHINE, buf2, &key);
+    ok(!res, "Failed to open key, error %lu.\n", res);
+
+    /* Registry key value is also lowercased. */
+    size = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    res = RegGetValueW(key, NULL, L"ClassGUID", RRF_RT_REG_SZ, NULL, buf, &size);
+    ok(!res, "Failed get key value, error %lu.\n", res);
+    ok(!lstrcmpW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+    RegCloseKey(key);
 
     ret = SetupDiDeleteDeviceInfo(set, &device);
     ok(ret, "Failed to delete device, error %#lx.\n", GetLastError());

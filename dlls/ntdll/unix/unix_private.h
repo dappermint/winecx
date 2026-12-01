@@ -221,6 +221,7 @@ extern BOOL is_prefix_bootstrap;
 extern BOOL wow64_using_32bit_prefix;
 extern SECTION_IMAGE_INFORMATION main_image_info;
 extern ULONG session_id;
+extern ULONG64 mitigation_options[2];
 extern int main_argc;
 extern char **main_argv;
 extern WCHAR **main_wargv;
@@ -397,6 +398,7 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
                                 OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
                                 ULONG options, void *ea_buffer, ULONG ea_length );
 extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
+extern void get_random( void *buf, ULONG len );
 extern void init_files(void);
 extern void init_cpu_info(void);
 extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
@@ -681,7 +683,7 @@ extern void *libd3dshared_load_addr, *libd3dshared_code_end;
 #else
 #define GPT_IMPORT(name) name
 #endif
-static const ULONG cpsr_user_mask = 0xf620fc30;
+static const ULONG cpsr_user_mask = 0xf0200000;
 
 /* LDT definitions */
 
@@ -689,11 +691,13 @@ static const ULONG cpsr_user_mask = 0xf620fc30;
 
 struct ldt_bits
 {
+    unsigned int base;
     unsigned int limit : 24;
     unsigned int type : 5;
     unsigned int granularity : 1;
     unsigned int default_big : 1;
 };
+C_ASSERT( sizeof(struct ldt_bits) == 8 );
 
 #define LDT_SIZE 8192
 
@@ -714,20 +718,21 @@ static inline unsigned int ldt_get_base( LDT_ENTRY ent )
             (unsigned int)ent.HighWord.Bits.BaseHi << 24);
 }
 
-static inline struct ldt_bits ldt_set_limit( struct ldt_bits bits, unsigned int limit )
+static inline struct ldt_bits ldt_set_addr( struct ldt_bits bits, unsigned int base, unsigned int limit )
 {
     if ((bits.granularity = (limit >= 0x100000))) limit >>= 12;
     bits.limit = limit;
+    bits.base = base;
     return bits;
 }
 
-static inline LDT_ENTRY ldt_make_entry( unsigned int base, struct ldt_bits bits )
+static inline LDT_ENTRY ldt_make_entry( struct ldt_bits bits )
 {
     LDT_ENTRY entry;
 
-    entry.BaseLow                   = (WORD)base;
-    entry.HighWord.Bits.BaseMid     = (BYTE)(base >> 16);
-    entry.HighWord.Bits.BaseHi      = (BYTE)(base >> 24);
+    entry.BaseLow                   = (WORD)bits.base;
+    entry.HighWord.Bits.BaseMid     = bits.base >> 16;
+    entry.HighWord.Bits.BaseHi      = bits.base >> 24;
     entry.LimitLow                  = (WORD)bits.limit;
     entry.HighWord.Bits.LimitHi     = bits.limit >> 16;
     entry.HighWord.Bits.Dpl         = 3;
@@ -760,17 +765,17 @@ static inline void ldt_free_entry( WORD sel )
 
 static inline LDT_ENTRY ldt_make_cs32_entry(void)
 {
-    return ldt_make_entry( 0, ldt_set_limit( code_segment, ~0u ));
+    return ldt_make_entry( ldt_set_addr( code_segment, 0, ~0u ));
 }
 
 static inline LDT_ENTRY ldt_make_ds32_entry(void)
 {
-    return ldt_make_entry( 0, ldt_set_limit( data_segment, ~0u ));
+    return ldt_make_entry( ldt_set_addr( data_segment, 0, ~0u ));
 }
 
 static inline LDT_ENTRY ldt_make_fs32_entry( void *teb )
 {
-    return ldt_make_entry( PtrToUlong(teb), ldt_set_limit( data_segment, page_size - 1 ));
+    return ldt_make_entry( ldt_set_addr( data_segment, PtrToUlong(teb), page_size - 1 ));
 }
 
 static inline int is_gdt_sel( WORD sel )

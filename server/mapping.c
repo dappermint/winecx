@@ -29,6 +29,9 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_RANDOM_H
+# include <sys/random.h>
+#endif
 #ifdef HAVE_LINUX_MEMFD_H
 # include <linux/memfd.h>
 #endif
@@ -95,7 +98,8 @@ static struct list shared_map_list = LIST_INIT( shared_map_list );
 /* memory view mapped in client address space */
 struct memory_view
 {
-    struct list     entry;           /* entry in per-process view list */
+    struct rb_entry rb_entry;        /* entry in per-process rbtree */
+    struct list     entry;           /* entry in per-process loadorder list (for image mappings) */
     struct fd      *fd;              /* fd for mapped file */
     struct ranges  *committed;       /* list of committed ranges in this mapping */
     struct shared_map *shared;       /* temp file for shared PE mapping */
@@ -225,11 +229,36 @@ static inline mem_size_t round_size( mem_size_t size, mem_size_t mask )
 
 static void unlink_temp_file( char *name );
 
+#ifndef HAVE_GETRANDOM
+static ssize_t getrandom( void *buffer, size_t size, unsigned int flags )
+{
+    static int urandom_fd = -2;
+
+    if (urandom_fd == -2) urandom_fd = open( "/dev/urandom", O_RDONLY );
+    if (urandom_fd == -1) return 0;
+    return read( urandom_fd, buffer, size );
+}
+#endif
+
+static unsigned int map_random(void)
+{
+    static unsigned int pos, data[32];
+
+    if (!pos)
+    {
+        if (getrandom( data, sizeof(data), 0 ) == -1) return 0;
+        pos = ARRAY_SIZE( data );
+    }
+    return data[--pos];
+}
+
 void init_memory(void)
 {
+    unsigned int random = map_random();
+
     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
-    free_map_addr( 0x60000000, 0x1c000000 );
-    free_map_addr( 0x600000000000, 0x100000000000 );
+    free_map_addr( 0x60000000, 0x1c000000 - ((random & 0xff) << 16) );
+    free_map_addr( 0x600000000000, (0x100000000000 - ((mem_size_t)random << 8)) & ~granularity_mask );
 }
 
 static void ranges_dump( struct object *obj, int verbose )
@@ -372,14 +401,23 @@ static void unlink_temp_file( char *name )
     if (temp_dir_fd != server_dir_fd) fchdir( server_dir_fd );
 }
 
-/* find a memory view from its base address */
-struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
+/* comparison function for memory views rbtree */
+static int compare_memory_views( const void *key, const struct rb_entry *entry )
 {
-    struct memory_view *view;
+    const client_ptr_t *addr = key;
+    const struct memory_view *view = RB_ENTRY_VALUE( entry, struct memory_view, rb_entry );
 
-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
-        if (view->base == base) return view;
+    if (*addr < view->base) return -1;
+    if (*addr > view->base) return 1;
+    return 0;
+}
 
+/* find a memory view from its base address */
+static struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
+{
+    struct rb_entry *entry = rb_get( &process->views_tree, &base );
+
+    if (entry) return RB_ENTRY_VALUE( entry, struct memory_view, rb_entry );
     set_error( STATUS_NOT_MAPPED_VIEW );
     return NULL;
 }
@@ -387,11 +425,16 @@ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base
 /* find a memory view from any address inside it */
 static struct memory_view *find_mapped_addr( struct process *process, client_ptr_t addr )
 {
-    struct memory_view *view;
+    struct rb_entry *ptr = process->views_tree.root;
 
-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
-        if (addr >= view->base && addr < view->base + view->size) return view;
+    while (ptr)
+    {
+        struct memory_view *view = RB_ENTRY_VALUE( ptr, struct memory_view, rb_entry );
 
+        if (view->base > addr) ptr = ptr->left;
+        else if (view->base + view->size <= addr) ptr = ptr->right;
+        else return view;
+    }
     set_error( STATUS_NOT_MAPPED_VIEW );
     return NULL;
 }
@@ -399,32 +442,35 @@ static struct memory_view *find_mapped_addr( struct process *process, client_ptr
 /* check if an address range is valid for creating a view */
 static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_size_t size )
 {
-    struct memory_view *view;
+    struct rb_entry *ptr = process->views_tree.root;
 
     if (!size) return 0;
     if (addr & (process->page_size - 1)) return 0;
     if (addr + size < addr) return 0;  /* overflow */
 
     /* check for overlapping view */
-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
+    while (ptr)
     {
-        if (view->base + view->size <= addr) continue;
-        if (view->base >= addr + size) continue;
-        return 0;
+        struct memory_view *view = RB_ENTRY_VALUE( ptr, struct memory_view, rb_entry );
+
+        if (view->base >= addr + size) ptr = ptr->left;
+        else if (view->base + view->size <= addr) ptr = ptr->right;
+        else return 0;
     }
     return 1;
 }
 
-/* get the main exe memory view */
-struct memory_view *get_exe_view( struct process *process )
+/* get the file name for a mapped view */
+static int get_view_nt_name( const struct memory_view *view, struct unicode_str *name )
 {
-    return LIST_ENTRY( list_head( &process->views ), struct memory_view, entry );
-}
-
-static int generate_dll_event( struct thread *thread, int code, struct memory_view *view )
-{
-    if (!(view->flags & SEC_IMAGE)) return 0;
-    generate_debug_event( thread, code, view );
+    if (view->namelen)  /* .so builtin */
+    {
+        name->str = view->name;
+        name->len = view->namelen;
+        return 1;
+    }
+    if (!view->fd) return 0;
+    *name = get_nt_name( view->fd );
     return 1;
 }
 
@@ -435,23 +481,26 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
     struct process *process = thread->process;
     struct unicode_str name;
 
-    if (view->flags & SEC_IMAGE)
+    if (!process->views_tree.root) process->views_tree.compare = compare_memory_views;
+    rb_put( &process->views_tree, &view->base, &view->rb_entry );
+
+    if (!(view->flags & SEC_IMAGE)) return 0;
+
+    if (is_process_init_done( process ))
     {
-        if (is_process_init_done( process ))
-        {
-            generate_dll_event( thread, DbgLoadDllStateChange, view );
-        }
-        else if (!(view->image.image_charact & IMAGE_FILE_DLL))
-        {
-            /* main exe */
-            free( process->image );
-            process->image = NULL;
-            if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
-                process->imagelen = name.len;
-            process->image_info = view->image;
-            list_add_head( &process->views, &view->entry );
-            return 1;
-        }
+        generate_debug_event( thread, DbgLoadDllStateChange, view );
+    }
+    else if (!(view->image.image_charact & IMAGE_FILE_DLL))
+    {
+        /* main exe */
+        free( process->image );
+        process->image = NULL;
+        if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
+            process->imagelen = name.len;
+        process->image_info = view->image;
+        process->image_info.base = view->base;
+        list_add_head( &process->views, &view->entry );
+        return 1;
     }
     list_add_tail( &process->views, &view->entry );
     return 0;
@@ -462,17 +511,18 @@ static void free_memory_view( struct memory_view *view )
     if (view->fd) release_object( view->fd );
     if (view->committed) release_object( view->committed );
     if (view->shared) release_object( view->shared );
-    list_remove( &view->entry );
+    if (view->flags & SEC_IMAGE) list_remove( &view->entry );
     free( view );
 }
 
 /* free all mapped views at process exit */
 void free_mapped_views( struct process *process )
 {
-    struct list *ptr;
+    struct rb_entry *ptr, *next;
 
-    while ((ptr = list_head( &process->views )))
-        free_memory_view( LIST_ENTRY( ptr, struct memory_view, entry ));
+    RB_FOR_EACH_DESTRUCTOR( ptr, next, &process->views_tree )
+        free_memory_view( RB_ENTRY_VALUE( ptr, struct memory_view, rb_entry ));
+    process->views_tree.root = NULL;
 }
 
 /* find the shared PE mapping for a given mapping */
@@ -851,8 +901,8 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
         IMAGE_LOAD_CONFIG_DIRECTORY64 cfg64;
     } cfg;
     off_t pos;
-    int size, has_relocs;
-    IMAGE_DATA_DIRECTORY *data_dirs, *exp_dir, *res_dir, *cfg_dir, *clr_dir;
+    int size;
+    IMAGE_DATA_DIRECTORY *data_dirs, *exp_dir, *res_dir, *cfg_dir, *clr_dir, *rel_dir;
     size_t mz_size, align_mask;
     unsigned int i, ret, nb_data_dirs;
 
@@ -960,8 +1010,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     res_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_RESOURCE );
     cfg_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
     clr_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR );
-    has_relocs = (GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_BASERELOC ) &&
-                  !(nt.FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED));
+    rel_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_BASERELOC );
 #undef GET_DATA_DIR
 
     mapping->image.is_hybrid     = 0;
@@ -983,7 +1032,8 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     if (mapping->image.alignment & page_mask)
         mapping->image.image_flags |= IMAGE_FLAGS_ImageMappedFlat;
     else if ((mapping->image.dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) &&
-             (has_relocs || mapping->image.contains_code) && !clr_dir)
+             !(mapping->image.image_charact & IMAGE_FILE_RELOCS_STRIPPED) &&
+             (rel_dir || mapping->image.contains_code) && !clr_dir)
         mapping->image.image_flags |= IMAGE_FLAGS_ImageDynamicallyRelocated;
 
     align_mask = max( mapping->image.alignment - 1, page_mask );
@@ -1203,20 +1253,6 @@ const struct pe_image_info *get_view_image_info( const struct memory_view *view,
     return &view->image;
 }
 
-/* get the file name for a mapped view */
-int get_view_nt_name( const struct memory_view *view, struct unicode_str *name )
-{
-    if (view->namelen)  /* .so builtin */
-    {
-        name->str = view->name;
-        name->len = view->namelen;
-        return 1;
-    }
-    if (!view->fd) return 0;
-    *name = get_nt_name( view->fd );
-    return 1;
-}
-
 /* generate all startup events of a given process */
 void generate_startup_debug_events( struct process *process )
 {
@@ -1229,10 +1265,10 @@ void generate_startup_debug_events( struct process *process )
     generate_debug_event( first_thread, DbgCreateProcessStateChange, view );
 
     /* generate ntdll.dll load event */
-    while (ptr && (ptr = list_next( &process->views, ptr )))
+    if (ptr && (ptr = list_next( &process->views, ptr )))
     {
         view = LIST_ENTRY( ptr, struct memory_view, entry );
-        if (generate_dll_event( first_thread, DbgLoadDllStateChange, view )) break;
+        generate_debug_event( first_thread, DbgLoadDllStateChange, view );
     }
 
     /* generate creation events */
@@ -1246,7 +1282,7 @@ void generate_startup_debug_events( struct process *process )
     while (ptr && (ptr = list_next( &process->views, ptr )))
     {
         view = LIST_ENTRY( ptr, struct memory_view, entry );
-        generate_dll_event( first_thread, DbgLoadDllStateChange, view );
+        generate_debug_event( first_thread, DbgLoadDllStateChange, view );
     }
 }
 
@@ -1282,6 +1318,35 @@ static enum server_fd_type mapping_get_fd_type( struct fd *fd )
     return FD_TYPE_FILE;
 }
 
+/* assign a mapping address to an exe image mapping */
+static client_ptr_t assign_exe_map_address( struct mapping *mapping )
+{
+    client_ptr_t start, end;
+    mem_size_t size = round_size( mapping->size, granularity_mask );
+
+    if (mapping->image.base >> 32)
+    {
+        start = 0x7ff600000000;
+        end   = 0x7ff800000000;
+        if (size >= end - start) return 0;
+        end -= size;
+    }
+    else if (mapping->image.base >> 28)
+    {
+        start = 0x10000000;
+        end   = 0x20000000;
+    }
+    else
+    {
+        start = is_machine_64bit( mapping->image.machine ) ? 0x10000 : 0x110000;
+        end   = 0x01000000;
+    }
+    start += ((client_ptr_t)map_random() << 16) % (end - start);
+    start &= ~granularity_mask;
+    set_fd_map_address( mapping->fd, start, 0 );
+    return start;
+}
+
 /* assign a mapping address to a PE image mapping */
 static client_ptr_t assign_map_address( struct mapping *mapping )
 {
@@ -1290,9 +1355,9 @@ static client_ptr_t assign_map_address( struct mapping *mapping )
     struct addr_range *range = (mapping->image.base >> 32) ? &ranges64 : &ranges32;
     mem_size_t size = round_size( mapping->size, granularity_mask );
 
-    if (!(mapping->image.image_charact & IMAGE_FILE_DLL)) return 0;
-
     if ((ret = get_fd_map_address( mapping->fd ))) return ret;
+
+    if (!(mapping->image.image_charact & IMAGE_FILE_DLL)) return assign_exe_map_address( mapping );
 
     for (i = 0; i < range->count; i++)
     {
@@ -1311,6 +1376,8 @@ void free_map_addr( client_ptr_t base, mem_size_t size )
     unsigned int i;
     client_ptr_t end = base + size;
     struct addr_range *range = (base >> 32) ? &ranges64 : &ranges32;
+
+    if (!size) return;  /* exe mapping */
 
     for (i = 0; i < range->count; i++)
     {
@@ -1758,7 +1825,8 @@ DECL_HANDLER(unmap_view)
     struct memory_view *view = find_mapped_view( current->process, req->base );
 
     if (!view) return;
-    generate_dll_event( current, DbgUnloadDllStateChange, view );
+    if (view->flags & SEC_IMAGE) generate_debug_event( current, DbgUnloadDllStateChange, view );
+    rb_remove( &current->process->views_tree, &view->rb_entry );
     free_memory_view( view );
 }
 

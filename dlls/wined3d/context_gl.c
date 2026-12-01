@@ -2206,7 +2206,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
     {
         GL_EXTCALL(glProvokingVertexEXT(GL_FIRST_VERTEX_CONVENTION_EXT));
     }
-    if (!(d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART))
+    if (!(d3d_info->wined3d_creation_flags & WINED3D_LEGACY))
     {
         if (gl_info->supported[ARB_ES3_COMPATIBILITY])
         {
@@ -2218,8 +2218,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
             FIXME("OpenGL implementation does not support GL_PRIMITIVE_RESTART_FIXED_INDEX.\n");
         }
     }
-    if (!(d3d_info->wined3d_creation_flags & WINED3D_LEGACY_CUBEMAP_FILTERING)
-            && gl_info->supported[ARB_SEAMLESS_CUBE_MAP])
+    if (!(d3d_info->wined3d_creation_flags & WINED3D_LEGACY) && gl_info->supported[ARB_SEAMLESS_CUBE_MAP])
     {
         gl_info->gl_ops.gl.p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
         checkGLcall("enable seamless cube map filtering");
@@ -3235,7 +3234,7 @@ BOOL wined3d_context_gl_apply_clear_state(struct wined3d_context_gl *context_gl,
                 if (rts[i])
                 {
                     struct wined3d_rendertarget_view_gl *rtv_gl = wined3d_rendertarget_view_gl(rts[i]);
-                    context_gl->blit_targets[i].gl_view = rtv_gl->gl_view;
+                    context_gl->blit_targets[i].gl_view = wined3d_rendertarget_view_gl_get(rtv_gl);
                     context_gl->blit_targets[i].resource = rtv_gl->v.resource;
                     context_gl->blit_targets[i].sub_resource_idx = rtv_gl->v.sub_resource_idx;
                     context_gl->blit_targets[i].layer_count = rtv_gl->v.layer_count;
@@ -3247,7 +3246,7 @@ BOOL wined3d_context_gl_apply_clear_state(struct wined3d_context_gl *context_gl,
             if (dsv)
             {
                 struct wined3d_rendertarget_view_gl *dsv_gl = wined3d_rendertarget_view_gl(dsv);
-                ds_info.gl_view = dsv_gl->gl_view;
+                ds_info.gl_view = wined3d_rendertarget_view_gl_get(dsv_gl);
                 ds_info.resource = dsv_gl->v.resource;
                 ds_info.sub_resource_idx = dsv_gl->v.sub_resource_idx;
                 ds_info.layer_count = dsv_gl->v.layer_count;
@@ -3400,7 +3399,7 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
             continue;
 
         view_gl = wined3d_rendertarget_view_gl(fb->render_targets[i]);
-        context_gl->blit_targets[i].gl_view = view_gl->gl_view;
+        context_gl->blit_targets[i].gl_view = wined3d_rendertarget_view_gl_get(view_gl);
         context_gl->blit_targets[i].resource = view_gl->v.resource;
         context_gl->blit_targets[i].sub_resource_idx = view_gl->v.sub_resource_idx;
         context_gl->blit_targets[i].layer_count = view_gl->v.layer_count;
@@ -3412,7 +3411,7 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
     if (fb->depth_stencil)
     {
         view_gl = wined3d_rendertarget_view_gl(fb->depth_stencil);
-        ds_info.gl_view = view_gl->gl_view;
+        ds_info.gl_view = wined3d_rendertarget_view_gl_get(view_gl);
         ds_info.resource = view_gl->v.resource;
         ds_info.sub_resource_idx = view_gl->v.sub_resource_idx;
         ds_info.layer_count = view_gl->v.layer_count;

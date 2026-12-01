@@ -27,7 +27,6 @@
 
 #include "windef.h"
 #include "winbase.h"
-#include "initguid.h"
 #include "objbase.h"
 #include "propsys.h"
 #include "propvarutil.h"
@@ -35,7 +34,9 @@
 #include "propkey.h"
 #include "wine/test.h"
 
-DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+#include "cguid.h"
+
+#include "initguid.h"
 DEFINE_GUID(dummy_guid, 0xdeadbeef, 0xdead, 0xbeef, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe);
 DEFINE_GUID(expect_guid, 0x12345678, 0x1234, 0x1234, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12);
 DEFINE_GUID(PKEY_WineTest, 0x7b317433, 0xdfa3, 0x4c44, 0xad, 0x3e, 0x2f, 0x80, 0x4b, 0x90, 0xdb, 0xf4);
@@ -982,6 +983,61 @@ static void test_PropVariantCompareEx(void)
     SysFreeString(str_2.bstrVal);
     SysFreeString(str_02.bstrVal);
     SysFreeString(str_b.bstrVal);
+}
+
+static void test_VariantCompare(void)
+{
+    static struct
+    {
+        DWORD len;
+        WCHAR string[8];
+    } bstr_66 = { 4, L"66" },
+        bstr_066 = { 6, L"066" };
+    static SAFEARRAY emptysafearray = {
+        .cDims = 1, .fFeatures = FADF_FIXEDSIZE, .cbElements = 4
+    };
+
+    static const struct
+    {
+        VARIANT v1;
+        VARIANT v2;
+        INT ret;
+    } test_data[] = {
+        /* matching variant type */
+        { {.vt = VT_EMPTY}, {.vt = VT_EMPTY}, 0 },
+        { {.vt = VT_I1, .cVal = 66}, {.vt = VT_I1, .cVal = 66}, 0 },
+        { {.vt = VT_I1, .cVal = 33}, {.vt = VT_I1, .cVal = 66}, -1 },
+        { {.vt = VT_I4, .lVal = 66}, {.vt = VT_I4, .lVal = 66}, 0 },
+        { {.vt = VT_I4, .lVal = 33}, {.vt = VT_I4, .lVal = 66}, -1 },
+        { {.vt = VT_UI4, .ulVal = 66}, {.vt = VT_UI4, .ulVal = 66}, 0 },
+        { {.vt = VT_UI4, .ulVal = 33}, {.vt = VT_UI4, .ulVal = 66}, -1 },
+        { {.vt = VT_BSTR, .bstrVal = bstr_66.string}, {.vt = VT_BSTR, .bstrVal = bstr_66.string}, 0 },
+        { {.vt = VT_BSTR, .bstrVal = bstr_66.string}, {.vt = VT_BSTR, .bstrVal = bstr_066.string}, 1 },
+        /* non-matching variant type */
+        { {.vt = VT_EMPTY}, {.vt = VT_NULL}, 0 },
+        { {.vt = VT_I4, .lVal = 66}, {.vt = VT_NULL}, 1 },
+        { {.vt = VT_I4 | VT_ARRAY, .parray = &emptysafearray}, {.vt = VT_NULL}, 1 },
+        { {.vt = VT_UI2, .uiVal = 66}, {.vt = VT_UI4, .ulVal = 99}, -1},
+        { {.vt = VT_UI8, .ullVal = 1}, {.vt = VT_I8, .llVal = -1}, 1 },
+        { {.vt = VT_UI4, .ulVal = 0}, {.vt = VT_I4, .lVal = -1}, 1},
+        /* not handled arguments */
+        { {.vt = VT_INT, .intVal = 1}, {.vt = VT_INT, .intVal = 0}, 0 },
+        { {.vt = VT_UINT, .uintVal = 1}, {.vt = VT_UINT, .uintVal = 0}, 0 },
+        { {.vt = VT_I1, .cVal = 66}, {.vt = VT_I2, .cVal = 99}, 0},
+        { {.vt = VT_UI8, .ullVal = 65}, {.vt = VT_BSTR, .bstrVal = bstr_66.string}, 0 },
+    };
+    int ret;
+
+    for (int i = 0; i < ARRAY_SIZE(test_data); i++)
+    {
+        winetest_push_context("%d) v1 = %s, v2 = %s", i,
+                debugstr_variant(&test_data[i].v1), debugstr_variant(&test_data[i].v2));
+        ret = VariantCompare(&test_data[i].v1, &test_data[i].v2);
+        ok(ret == test_data[i].ret, "got %d\n", ret);
+        ret = VariantCompare(&test_data[i].v2, &test_data[i].v1);
+        ok(ret == -test_data[i].ret, "got %d\n", ret);
+        winetest_pop_context();
+    }
 }
 
 static void test_intconversions(void)
@@ -2482,6 +2538,39 @@ static void test_PSCreateMemoryPropertyStore(void)
     IPropertyStoreCache_Release(propstorecache);
 }
 
+static void test_marshalling(void)
+{
+    IPropertyStore *propstore;
+    IMarshal *marshal;
+    IGlobalInterfaceTable *pGIT;
+    DWORD cookie;
+    HRESULT hr;
+
+    CoInitialize(NULL);
+
+    hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL,
+                      CLSCTX_INPROC_SERVER, &IID_IGlobalInterfaceTable,
+                      (void**)&pGIT);
+
+    hr = PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&propstore);
+    ok(hr == S_OK, "PSCreateMemoryPropertyStore failed: 0x%08lx.\n", hr);
+
+    hr = IPropertyStore_QueryInterface(propstore, &IID_IMarshal, (void**)&marshal);
+    ok(hr == E_NOINTERFACE, "got 0x%08lx.\n", hr);
+
+    hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(pGIT, (IUnknown*)propstore, &IID_IPropertyStore, &cookie);
+    ok(hr == S_OK, "RegisterInterfaceInGlobal failed: 0x%08lx.\n", hr);
+
+    hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(pGIT, cookie);
+    ok(hr == S_OK, "_RevokeInterfaceFromGlobal failed: 0x%08lx.\n", hr);
+
+    IGlobalInterfaceTable_Release(pGIT);
+
+    IPropertyStore_Release(propstore);
+
+    CoUninitialize();
+}
+
 static void  test_propertystore(void)
 {
     IPropertyStore *propstore;
@@ -3255,10 +3344,12 @@ START_TEST(propsys)
     test_VariantToStringWithDefault();
     test_VariantToString();
     test_VariantToPropVariant();
+    test_VariantCompare();
     test_PropVariantToVariant();
     test_PropVariantGetStringElem();
     test_PropVariantToFileTime();
     test_PropVariantToUInt32Vector();
 
     test_PropertySystem();
+    test_marshalling();
 }
