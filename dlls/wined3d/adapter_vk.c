@@ -2614,7 +2614,7 @@ static BOOL wined3d_adapter_vk_init(struct wined3d_adapter_vk *adapter_vk,
     /* CW HACK 18311: Use the Vulkan renderer on macOS for d3d10/11. */
     if (wined3d_settings.renderer == WINED3D_RENDERER_AUTO)
     {
-        bool d3d10 = !(wined3d_creation_flags & WINED3D_PIXEL_CENTER_INTEGER);
+        bool d3d10 = !(wined3d_creation_flags & WINED3D_LEGACY);
         bool moltenvk = adapter_vk->driver_properties.driverID == VK_DRIVER_ID_MOLTENVK;
 
         if (!moltenvk || !d3d10)
